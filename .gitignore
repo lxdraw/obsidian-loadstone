@@ -1,0 +1,15 @@
+node_modules/
+main.js
+*.log
+.DS_Store
+data.json
+
+# Terraform (provider plugins, local state, plans — never commit these)
+infra/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+# .terraform.lock.hcl IS committed on purpose (pins provider versions)
+
+# Claude Code local config
+.claude/settings.local.json

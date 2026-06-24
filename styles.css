@@ -1,0 +1,35 @@
+.s3sync-status-bar {
+  cursor: pointer;
+}
+
+.s3sync-status-bar.is-error {
+  color: var(--text-error);
+}
+
+.s3sync-status-bar.is-syncing {
+  color: var(--text-accent);
+}
+
+.s3sync-signin-modal .s3sync-form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.s3sync-signin-modal input {
+  width: 100%;
+}
+
+.s3sync-signin-modal .s3sync-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.s3sync-signin-modal .s3sync-error {
+  color: var(--text-error);
+  margin-top: 8px;
+  white-space: pre-wrap;
+}

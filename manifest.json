@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-loadstone",
+  "name": "Loadstone",
+  "version": "0.1.0",
+  "minAppVersion": "1.4.0",
+  "description": "Sync your vault to an S3 bucket using short-lived AWS credentials issued via Cognito.",
+  "author": "alexdrawbond",
+  "isDesktopOnly": false
+}
