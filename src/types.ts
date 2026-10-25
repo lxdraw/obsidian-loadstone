@@ -38,6 +38,8 @@ export interface SyncResult {
   deletedLocal: string[];
   deletedRemote: string[];
   conflicts: string[];
+  /** Local versions saved aside by keep-both conflict resolution. */
+  conflictCopies: string[];
   failed: { path: string; error: string }[];
   durationMs: number;
 }

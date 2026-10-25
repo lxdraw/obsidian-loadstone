@@ -1,4 +1,4 @@
-import { Notice, Plugin, TFile, type EventRef } from "obsidian";
+import { Notice, Plugin, TFile, normalizePath, type EventRef } from "obsidian";
 import {
   DEFAULT_SETTINGS,
   S3SyncSettingTab,
@@ -7,13 +7,24 @@ import {
 } from "./settings";
 import { ensureValidTokens, getCredentialsProvider, SignInModal } from "./auth";
 import { createS3Client } from "./s3client";
-import { listLocalFiles } from "./fileutils";
+import { listLocalFiles, matchesAnyPattern } from "./fileutils";
 import { runSyncCycle } from "./sync";
+import { ManifestConflictError } from "./manifest";
 import { Logger } from "./logger";
+import { SyncLog, SyncLogModal } from "./synclog";
+import type { SyncResult } from "./types";
+
+// A concurrent sync from another device makes our manifest write fail; the
+// cycle is then re-run against the fresh remote state.
+const MAX_SYNC_ATTEMPTS = 3;
+
+// The plugin's ID before it was renamed to obsidian-loadstone.
+const LEGACY_PLUGIN_ID = "obsidian-s3-sync";
 
 export default class S3SyncPlugin extends Plugin {
   settings!: S3SyncSettings;
   logger!: Logger;
+  syncLog!: SyncLog;
 
   private statusBarEl: HTMLElement | null = null;
   private syncInProgress = false;
@@ -24,6 +35,7 @@ export default class S3SyncPlugin extends Plugin {
   async onload(): Promise<void> {
     await this.loadSettings();
     this.logger = new Logger(this.settings.logLevel);
+    this.syncLog = new SyncLog(this.app.vault.adapter, this.pluginPath("sync.log"));
     if (ensureVaultId(this.settings, this.app.vault.getName())) await this.saveSettings();
 
     this.addRibbonIcon("refresh-cw", "Sync vault with S3", () => this.triggerSync());
@@ -49,6 +61,12 @@ export default class S3SyncPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "show-sync-log",
+      name: "Show sync log",
+      callback: async () => new SyncLogModal(this.app, await this.syncLog.read()).open(),
+    });
+
     this.addSettingTab(new S3SyncSettingTab(this.app, this));
 
     this.reconfigureStatusBar();
@@ -57,6 +75,30 @@ export default class S3SyncPlugin extends Plugin {
 
   onunload(): void {
     this.teardownTriggers();
+  }
+
+  private pluginPath(name: string): string {
+    return normalizePath(`${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/${name}`);
+  }
+
+  /**
+   * The plugin's own files that must never be synced: data.json holds this
+   * device's refresh token and sync baseline, and is rewritten on every sync.
+   * Syncing it caused a conflict on every run and let one device's baseline
+   * overwrite another's.
+   */
+  private isInternalPath(path: string): boolean {
+    // Also cover the folder this plugin used before it was renamed, whose
+    // state files (with refresh tokens) older versions uploaded.
+    const dirs = [
+      this.pluginPath("") + "/",
+      normalizePath(`${this.app.vault.configDir}/plugins/${LEGACY_PLUGIN_ID}`) + "/",
+    ];
+    return dirs.some((dir) => {
+      if (!path.startsWith(dir)) return false;
+      const name = path.slice(dir.length);
+      return name === "data.json" || name === "sync.log" || name.startsWith("data.conflict-");
+    });
   }
 
   async loadSettings(): Promise<void> {
@@ -147,6 +189,47 @@ export default class S3SyncPlugin extends Plugin {
     this.fileEventRefs = [];
   }
 
+  private async finishSync(
+    result: SyncResult,
+    baseManifest: NonNullable<S3SyncSettings["lastSyncManifest"]>,
+  ): Promise<void> {
+    this.logger.info("Sync result", result);
+    for (const p of result.deletedLocal) this.logger.info(`Deleted on this device: ${p}`);
+    for (const p of result.deletedRemote) this.logger.info(`Deleted from S3: ${p}`);
+    await this.syncLog.record(result);
+
+    // Failed paths keep their old baseline (see runSyncCycle), so it's always
+    // safe to persist; they're retried next sync.
+    this.settings.lastSyncManifest = baseManifest;
+    this.settings.lastSyncTime = Date.now();
+    await this.saveSettings();
+
+    // Deletions get their own notice that stays until dismissed, naming every
+    // file, so they can't go unnoticed.
+    const deletions: string[] = [];
+    if (result.deletedLocal.length) {
+      deletions.push(listPaths("Deleted on this device (moved to trash)", result.deletedLocal));
+    }
+    if (result.deletedRemote.length) {
+      deletions.push(listPaths("Deleted from S3", result.deletedRemote));
+    }
+    if (deletions.length) new Notice(`Loadstone deleted files\n${deletions.join("\n")}`, 0);
+
+    if (result.conflicts.length) {
+      new Notice(`Loadstone: ${listPaths("Conflicts", result.conflicts)}`, 15000);
+    }
+
+    if (result.failed.length > 0) {
+      const sample = result.failed.slice(0, 3).map((f) => `${f.path}: ${f.error}`).join("\n");
+      const more = result.failed.length > 3 ? `\n+${result.failed.length - 3} more` : "";
+      new Notice(`Loadstone: ${result.failed.length} file(s) failed.\n${sample}${more}`, 10000);
+      this.updateStatusBar("error");
+    } else {
+      new Notice(`Loadstone: ${summarizeResult(result)}`);
+      this.updateStatusBar("idle");
+    }
+  }
+
   async triggerSync(): Promise<void> {
     if (this.syncInProgress) {
       new Notice("Sync already running.");
@@ -177,50 +260,55 @@ export default class S3SyncPlugin extends Plugin {
 
       const credentials = getCredentialsProvider(this.settings);
       const s3 = createS3Client(this.settings, credentials);
-
-      const localFiles = await listLocalFiles(
-        this.app.vault.adapter,
-        this.settings.excludePatterns,
-        this.settings.maxFileSizeMB,
-        this.settings.lastSyncManifest?.files,
-        (msg) => this.logger.warn(msg),
-      );
-      this.logger.debug(`Local file count: ${Object.keys(localFiles).length}`);
-
-      const { result, mergedManifest } = await runSyncCycle({
-        s3,
-        adapter: this.app.vault.adapter,
-        bucket: this.settings.s3BucketName,
-        prefix: this.settings.s3Prefix,
-        vaultId: this.settings.vaultId,
-        baseManifest: this.settings.lastSyncManifest,
-        localFiles,
-        conflictResolution: this.settings.conflictResolution,
-      });
-
-      this.logger.info("Sync result", result);
-
-      if (result.failed.length > 0) {
-        const sample = result.failed.slice(0, 3).map((f) => `${f.path}: ${f.error}`).join("\n");
-        const more = result.failed.length > 3 ? `\n+${result.failed.length - 3} more` : "";
-        new Notice(`Loadstone: ${result.failed.length} file(s) failed.\n${sample}${more}`, 10000);
-        this.updateStatusBar("error");
-      } else {
-        this.settings.lastSyncManifest = mergedManifest;
-        this.settings.lastSyncTime = Date.now();
-        await this.saveSettings();
-        const summary = summarizeResult(result);
-        if (summary) new Notice(`Loadstone: ${summary}`);
-        this.updateStatusBar("idle");
-      }
+      const isExcluded = (path: string) =>
+        matchesAnyPattern(path, this.settings.excludePatterns);
 
       try {
-        s3.destroy();
-      } catch {
-        // ignore
+        for (let attempt = 1; ; attempt++) {
+          const { files: localFiles, skipped } = await listLocalFiles(
+            this.app.vault.adapter,
+            (path) => this.isInternalPath(path) || isExcluded(path),
+            this.settings.maxFileSizeMB,
+            this.settings.lastSyncManifest?.files,
+            (msg) => this.logger.warn(msg),
+          );
+          this.logger.debug(`Local file count: ${Object.keys(localFiles).length}`);
+
+          try {
+            const { result, baseManifest } = await runSyncCycle({
+              s3,
+              adapter: this.app.vault.adapter,
+              bucket: this.settings.s3BucketName,
+              prefix: this.settings.s3Prefix,
+              vaultId: this.settings.vaultId,
+              baseManifest: this.settings.lastSyncManifest,
+              localFiles,
+              skippedPaths: skipped,
+              isExcluded,
+              isInternal: (path) => this.isInternalPath(path),
+              conflictResolution: this.settings.conflictResolution,
+            });
+            await this.finishSync(result, baseManifest);
+            break;
+          } catch (e) {
+            if (!(e instanceof ManifestConflictError)) throw e;
+            if (e.result) {
+              await this.syncLog.record(e.result, `attempt ${attempt}; remote manifest changed, not saved`);
+            }
+            if (attempt >= MAX_SYNC_ATTEMPTS) throw e;
+            this.logger.info(`Remote changed during sync; retrying (attempt ${attempt + 1})`);
+          }
+        }
+      } finally {
+        try {
+          s3.destroy();
+        } catch {
+          // ignore
+        }
       }
     } catch (e) {
       this.logger.error("Sync failed", e);
+      await this.syncLog.recordError((e as Error).message ?? String(e));
       new Notice(`Loadstone sync failed: ${(e as Error).message}`, 10000);
       this.updateStatusBar("error");
     } finally {
@@ -229,13 +317,13 @@ export default class S3SyncPlugin extends Plugin {
   }
 }
 
-function summarizeResult(r: {
-  pushed: string[];
-  pulled: string[];
-  deletedLocal: string[];
-  deletedRemote: string[];
-  conflicts: string[];
-}): string {
+function listPaths(label: string, paths: string[], max = 10): string {
+  const shown = paths.slice(0, max).map((p) => `  • ${p}`);
+  if (paths.length > max) shown.push(`  …and ${paths.length - max} more (see sync log)`);
+  return `${label}:\n${shown.join("\n")}`;
+}
+
+function summarizeResult(r: SyncResult): string {
   const parts: string[] = [];
   if (r.pushed.length) parts.push(`${r.pushed.length} pushed`);
   if (r.pulled.length) parts.push(`${r.pulled.length} pulled`);

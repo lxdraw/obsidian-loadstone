@@ -146,7 +146,10 @@ export async function refreshTokens(
     return tokens;
   } catch (e) {
     console.warn("[Loadstone] Token refresh failed", e);
-    return null;
+    // Only a rejected refresh token means the user must sign in again. Network
+    // errors (e.g. a phone that's offline) must not discard the session.
+    if ((e as Error).name === "NotAuthorizedException") return null;
+    throw e;
   } finally {
     client.destroy();
   }

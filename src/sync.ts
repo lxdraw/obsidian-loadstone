@@ -13,10 +13,11 @@ import type {
   SyncResult,
 } from "./types";
 import { MANIFEST_VERSION } from "./types";
-import { sha256Hex } from "./fileutils";
+import { ensureParentFolder, sha256Hex } from "./fileutils";
 import {
   buildManifestFromEntries,
   loadRemoteManifest,
+  ManifestConflictError,
   pruneTombstones,
   saveRemoteManifest,
 } from "./manifest";
@@ -90,13 +91,23 @@ export function computeSyncActions(
         continue;
       }
       if (localExists && remoteTomb) {
-        actions.push({
-          type: "conflict",
-          path,
-          localEntry: localActive,
-          remoteEntry: undefined,
-        });
+        // This device never synced the file, so it was created (or re-created)
+        // here after the remote deletion. Keep it.
+        actions.push({ type: "push", path, localEntry: localActive });
         continue;
+      }
+      continue;
+    }
+
+    // Absent from the remote manifest (no tombstone) means the remote side lost
+    // track of the file -- e.g. a pruned tombstone or a manifest written by an
+    // older client. That is not evidence of a deletion, so never delete local
+    // data because of it: re-upload what we have, or finish our own deletion.
+    if (!r) {
+      if (localExists) {
+        actions.push({ type: "push", path, localEntry: localActive });
+      } else {
+        actions.push({ type: "delete-remote", path });
       }
       continue;
     }
@@ -220,11 +231,16 @@ async function pull(ctx: ExecuteContext, action: SyncAction): Promise<void> {
     }),
   );
   const bytes = await streamToArrayBuffer(obj.Body);
+  await ensureParentFolder(ctx.adapter, action.path);
   await ctx.adapter.writeBinary(action.path, bytes);
   const stat = await ctx.adapter.stat(action.path);
+  // Record the hash of what we actually wrote, not the manifest's claim: the
+  // object can be newer than the manifest that pointed us at it. Trusting the
+  // claim pairs new content with an old hash, and the (mtime, size) hash cache
+  // then hides the mismatch from every later sync.
   ctx.finalFiles[action.path] = {
     path: action.path,
-    contentHash: remote.contentHash,
+    contentHash: await sha256Hex(bytes),
     mtime: stat?.mtime ?? Date.now(),
     size: stat?.size ?? bytes.byteLength,
   };
@@ -234,7 +250,10 @@ async function pull(ctx: ExecuteContext, action: SyncAction): Promise<void> {
 async function push(ctx: ExecuteContext, action: SyncAction): Promise<void> {
   const local = action.localEntry;
   if (!local) throw new Error(`Push action missing local entry for ${action.path}`);
+  // The file may have been edited since it was listed; describe the bytes
+  // actually uploaded, for the same reason as in pull().
   const data = await ctx.adapter.readBinary(action.path);
+  const stat = await ctx.adapter.stat(action.path);
   await ctx.s3.send(
     new PutObjectCommand({
       Bucket: ctx.bucket,
@@ -245,21 +264,19 @@ async function push(ctx: ExecuteContext, action: SyncAction): Promise<void> {
   );
   ctx.finalFiles[action.path] = {
     path: action.path,
-    contentHash: local.contentHash,
-    mtime: local.mtime,
-    size: local.size,
+    contentHash: await sha256Hex(data),
+    mtime: stat?.mtime ?? local.mtime,
+    size: data.byteLength,
   };
   ctx.result.pushed.push(action.path);
 }
 
 async function deleteLocal(ctx: ExecuteContext, action: SyncAction): Promise<void> {
   if (await ctx.adapter.exists(action.path)) {
-    if (typeof ctx.adapter.trashSystem === "function") {
-      const trashed = await ctx.adapter.trashSystem(action.path);
-      if (!trashed) await ctx.adapter.remove(action.path);
-    } else {
-      await ctx.adapter.remove(action.path);
-    }
+    // Always keep a recoverable copy: system trash on desktop, the vault's
+    // .trash folder where that isn't available (mobile).
+    const trashed = await ctx.adapter.trashSystem(action.path);
+    if (!trashed) await ctx.adapter.trashLocal(action.path);
   }
   ctx.finalFiles[action.path] = {
     path: action.path,
@@ -316,44 +333,39 @@ async function resolveConflict(
     return;
   }
 
-  // keep-both
-  if (action.localEntry) {
-    const data = await ctx.adapter.readBinary(action.path);
-    const renamed = conflictName(action.path, ctx.now);
-    await ctx.adapter.writeBinary(renamed, data);
-    const renameStat = await ctx.adapter.stat(renamed);
-    ctx.finalFiles[renamed] = {
-      path: renamed,
-      contentHash: action.localEntry.contentHash,
-      mtime: renameStat?.mtime ?? ctx.now,
-      size: renameStat?.size ?? data.byteLength,
-    };
-    await ctx.s3.send(
-      new PutObjectCommand({
-        Bucket: ctx.bucket,
-        Key: joinPrefix(ctx.prefix, renamed),
-        Body: new Uint8Array(data),
-        ContentType: "application/octet-stream",
-      }),
-    );
+  // keep-both. When one side is a deletion there's only one version to keep.
+  if (!action.remoteEntry) {
+    await push(ctx, { ...action, type: "push" });
+    ctx.result.conflicts.push(action.path);
+    return;
   }
-
-  if (action.remoteEntry) {
+  if (!action.localEntry) {
     await pull(ctx, { ...action, type: "pull" });
-  } else if (action.localEntry) {
-    if (await ctx.adapter.exists(action.path)) {
-      await ctx.adapter.remove(action.path);
-    }
-    ctx.finalFiles[action.path] = {
-      path: action.path,
-      contentHash: "",
-      mtime: 0,
-      size: 0,
-      deleted: true,
-      deletedAt: ctx.now,
-    };
+    ctx.result.conflicts.push(action.path);
+    return;
   }
 
+  const data = await ctx.adapter.readBinary(action.path);
+  const renamed = conflictName(action.path, ctx.now);
+  await ctx.adapter.writeBinary(renamed, data);
+  await ctx.s3.send(
+    new PutObjectCommand({
+      Bucket: ctx.bucket,
+      Key: joinPrefix(ctx.prefix, renamed),
+      Body: new Uint8Array(data),
+      ContentType: "application/octet-stream",
+    }),
+  );
+  const renameStat = await ctx.adapter.stat(renamed);
+  ctx.finalFiles[renamed] = {
+    path: renamed,
+    contentHash: await sha256Hex(data),
+    mtime: renameStat?.mtime ?? ctx.now,
+    size: renameStat?.size ?? data.byteLength,
+  };
+  ctx.result.conflictCopies.push(renamed);
+
+  await pull(ctx, { ...action, type: "pull" });
   ctx.result.conflicts.push(action.path);
 }
 
@@ -410,12 +422,25 @@ export interface RunSyncCycleArgs {
   vaultId: string;
   baseManifest: SyncManifest | null;
   localFiles: Record<string, SyncFileEntry>;
+  /** Present locally but not hashed this run; neither side may act on them. */
+  skippedPaths: Set<string>;
+  /** User exclude patterns. Excluded paths are left untouched on both sides. */
+  isExcluded: (path: string) => boolean;
+  /**
+   * The plugin's own state (data.json etc). Never synced, and purged from the
+   * remote if an older version of the plugin uploaded it.
+   */
+  isInternal: (path: string) => boolean;
   conflictResolution: ConflictResolution;
 }
 
-export async function runSyncCycle(
-  args: RunSyncCycleArgs,
-): Promise<{ result: SyncResult; mergedManifest: SyncManifest }> {
+export interface SyncCycleOutput {
+  result: SyncResult;
+  /** New baseline to persist locally for the next three-way merge. */
+  baseManifest: SyncManifest;
+}
+
+export async function runSyncCycle(args: RunSyncCycleArgs): Promise<SyncCycleOutput> {
   const start = Date.now();
   const result: SyncResult = {
     pushed: [],
@@ -423,24 +448,44 @@ export async function runSyncCycle(
     deletedLocal: [],
     deletedRemote: [],
     conflicts: [],
+    conflictCopies: [],
     failed: [],
     durationMs: 0,
   };
 
-  const remoteManifest = await loadRemoteManifest(args.s3, args.bucket, args.prefix);
+  const { manifest: remoteManifest, etag } = await loadRemoteManifest(
+    args.s3,
+    args.bucket,
+    args.prefix,
+  );
   const remoteFiles = remoteManifest?.files ?? {};
   const baseFiles = args.baseManifest?.files ?? {};
 
-  const actions = computeSyncActions(baseFiles, args.localFiles, remoteFiles);
+  const inScope = (path: string) =>
+    !args.isInternal(path) && !args.isExcluded(path) && !args.skippedPaths.has(path);
+  const scoped = (files: Record<string, SyncFileEntry>) =>
+    Object.fromEntries(Object.entries(files).filter(([p]) => inScope(p)));
 
+  const actions = computeSyncActions(
+    scoped(baseFiles),
+    scoped(args.localFiles),
+    scoped(remoteFiles),
+  );
+  for (const [path, entry] of Object.entries(remoteFiles)) {
+    if (args.isInternal(path) && !entry.deleted) {
+      actions.push({ type: "delete-remote", path });
+    }
+  }
+
+  // Start from the remote manifest so entries this device doesn't act on
+  // (excluded, skipped, tombstones) are carried forward rather than silently
+  // dropped -- other devices would read a dropped entry as a deletion.
   const finalFiles: Record<string, SyncFileEntry> = {};
-  for (const [path, entry] of Object.entries(args.localFiles)) {
+  for (const [path, entry] of Object.entries(remoteFiles)) {
     finalFiles[path] = { ...entry };
   }
-  for (const [path, entry] of Object.entries(remoteFiles)) {
-    if (entry.deleted && !finalFiles[path]) {
-      finalFiles[path] = { ...entry };
-    }
+  for (const [path, entry] of Object.entries(args.localFiles)) {
+    if (inScope(path)) finalFiles[path] = { ...entry };
   }
 
   const ctx: ExecuteContext = {
@@ -457,12 +502,12 @@ export async function runSyncCycle(
 
   await executeSyncActions(ctx, actions);
 
-  for (const path of Object.keys(finalFiles)) {
-    const entry = finalFiles[path];
-    if (entry.deleted) continue;
-    if (!args.localFiles[path] && !ctx.result.pulled.includes(path)) {
-      delete finalFiles[path];
-    }
+  // A failed action leaves the remote as it was, so advertise the remote's
+  // existing entry rather than whatever local state we pre-filled above.
+  const failedPaths = new Set(result.failed.map((f) => f.path));
+  for (const path of failedPaths) {
+    if (remoteFiles[path]) finalFiles[path] = { ...remoteFiles[path] };
+    else delete finalFiles[path];
   }
 
   const merged: SyncManifest = {
@@ -473,12 +518,30 @@ export async function runSyncCycle(
   };
   pruneTombstones(merged);
 
-  if (result.failed.length === 0) {
-    await saveRemoteManifest(args.s3, args.bucket, args.prefix, merged);
+  try {
+    await saveRemoteManifest(args.s3, args.bucket, args.prefix, merged, etag);
+  } catch (e) {
+    if (e instanceof ManifestConflictError) e.result = result;
+    throw e;
+  }
+
+  // The local baseline matches the merged manifest, except for paths this run
+  // didn't settle: keep their old baseline so the next sync re-evaluates them
+  // instead of mistaking a not-yet-applied remote change for "unchanged".
+  const nextBase: Record<string, SyncFileEntry> = {};
+  for (const [path, entry] of Object.entries(merged.files)) {
+    if (inScope(path) && !failedPaths.has(path)) nextBase[path] = entry;
+  }
+  for (const [path, entry] of Object.entries(baseFiles)) {
+    if (args.isInternal(path)) continue;
+    if (!inScope(path) || failedPaths.has(path)) nextBase[path] = entry;
   }
 
   result.durationMs = Date.now() - start;
-  return { result, mergedManifest: merged };
+  return {
+    result,
+    baseManifest: { ...merged, files: nextBase },
+  };
 }
 
 export { buildManifestFromEntries };

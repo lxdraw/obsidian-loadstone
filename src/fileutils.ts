@@ -73,14 +73,22 @@ async function listRecursive(
   }
 }
 
+export interface LocalListing {
+  files: Record<string, SyncFileEntry>;
+  // Paths that exist locally but couldn't be hashed (too large, unreadable).
+  // They must not be mistaken for deletions.
+  skipped: Set<string>;
+}
+
 export async function listLocalFiles(
   adapter: DataAdapter,
-  excludePatterns: string[],
+  isExcluded: (path: string) => boolean,
   maxFileSizeMB: number,
   prevManifestFiles: Record<string, SyncFileEntry> | undefined,
   onWarn?: (msg: string) => void,
-): Promise<Record<string, SyncFileEntry>> {
-  const result: Record<string, SyncFileEntry> = {};
+): Promise<LocalListing> {
+  const files: Record<string, SyncFileEntry> = {};
+  const skipped = new Set<string>();
   const all: string[] = [];
   await listRecursive(adapter, "", all);
 
@@ -88,19 +96,21 @@ export async function listLocalFiles(
 
   for (const rawPath of all) {
     const path = normalizePath(rawPath);
-    if (matchesAnyPattern(path, excludePatterns)) continue;
+    if (isExcluded(path)) continue;
 
     let stat;
     try {
-      stat = await adapter.stat(path);
+      stat = await adapter.stat(rawPath);
     } catch (e) {
       onWarn?.(`stat failed for ${path}: ${(e as Error).message}`);
+      skipped.add(path);
       continue;
     }
     if (!stat || stat.type !== "file") continue;
 
     if (stat.size > maxBytes) {
       onWarn?.(`Skipping ${path}: size ${stat.size} exceeds limit`);
+      skipped.add(path);
       continue;
     }
 
@@ -112,15 +122,16 @@ export async function listLocalFiles(
       contentHash = prev.contentHash;
     } else {
       try {
-        const data = await adapter.readBinary(path);
+        const data = await adapter.readBinary(rawPath);
         contentHash = await sha256Hex(data);
       } catch (e) {
         onWarn?.(`read failed for ${path}: ${(e as Error).message}`);
+        skipped.add(path);
         continue;
       }
     }
 
-    result[path] = {
+    files[path] = {
       path,
       contentHash,
       mtime,
@@ -128,5 +139,15 @@ export async function listLocalFiles(
     };
   }
 
-  return result;
+  return { files, skipped };
+}
+
+export async function ensureParentFolder(
+  adapter: DataAdapter,
+  path: string,
+): Promise<void> {
+  const lastSlash = path.lastIndexOf("/");
+  if (lastSlash <= 0) return;
+  const dir = path.slice(0, lastSlash);
+  if (!(await adapter.exists(dir))) await adapter.mkdir(dir);
 }

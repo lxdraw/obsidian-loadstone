@@ -11,6 +11,7 @@ import {
   TOMBSTONE_TTL_MS,
   type SyncFileEntry,
   type SyncManifest,
+  type SyncResult,
 } from "./types";
 
 export function createEmptyManifest(vaultId: string): SyncManifest {
@@ -47,38 +48,62 @@ async function streamToString(body: unknown): Promise<string> {
   throw new Error("Unsupported S3 response body type");
 }
 
+export interface RemoteManifest {
+  manifest: SyncManifest | null;
+  // ETag of the manifest object, or null when it doesn't exist yet. Used to
+  // make the write-back conditional so concurrent syncs can't clobber each other.
+  etag: string | null;
+}
+
+/** Another device wrote the remote manifest while this sync was running. */
+export class ManifestConflictError extends Error {
+  /** What the rejected attempt had already done, so it can still be logged. */
+  result?: SyncResult;
+
+  constructor() {
+    super("Remote manifest changed during sync");
+    this.name = "ManifestConflictError";
+  }
+}
+
+function httpStatus(e: unknown): number | undefined {
+  return (e as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+}
+
 export async function loadRemoteManifest(
   s3: S3Client,
   bucket: string,
   prefix: string,
-): Promise<SyncManifest | null> {
+): Promise<RemoteManifest> {
+  let result;
   try {
-    const result = await s3.send(
+    result = await s3.send(
       new GetObjectCommand({
         Bucket: bucket,
         Key: joinPrefix(prefix, MANIFEST_KEY),
       }),
     );
-    const text = await streamToString(result.Body);
-    if (!text) return null;
-    const parsed = JSON.parse(text) as SyncManifest;
-    if (typeof parsed !== "object" || parsed === null) return null;
-    if (typeof parsed.version !== "number") return null;
-    if (!parsed.files || typeof parsed.files !== "object") parsed.files = {};
-    return parsed;
   } catch (e) {
-    if (e instanceof NoSuchKey) return null;
+    if (e instanceof NoSuchKey) return { manifest: null, etag: null };
     if (
       e instanceof S3ServiceException &&
       (e.name === "NoSuchKey" || e.$metadata?.httpStatusCode === 404)
     ) {
-      return null;
+      return { manifest: null, etag: null };
     }
-    const code = (e as { $metadata?: { httpStatusCode?: number } }).$metadata
-      ?.httpStatusCode;
-    if (code === 404) return null;
+    if (httpStatus(e) === 404) return { manifest: null, etag: null };
     throw e;
   }
+  const etag = result.ETag ?? null;
+  // A manifest that exists but can't be parsed must not be treated as "empty":
+  // that would make every file look new or deleted. Fail the sync instead.
+  const text = await streamToString(result.Body);
+  const parsed = JSON.parse(text) as SyncManifest;
+  if (typeof parsed !== "object" || parsed === null || typeof parsed.version !== "number") {
+    throw new Error("Remote manifest is malformed");
+  }
+  if (!parsed.files || typeof parsed.files !== "object") parsed.files = {};
+  return { manifest: parsed, etag };
 }
 
 export async function saveRemoteManifest(
@@ -86,16 +111,24 @@ export async function saveRemoteManifest(
   bucket: string,
   prefix: string,
   manifest: SyncManifest,
+  etag: string | null,
 ): Promise<void> {
   const body = JSON.stringify(manifest);
-  await s3.send(
-    new PutObjectCommand({
-      Bucket: bucket,
-      Key: joinPrefix(prefix, MANIFEST_KEY),
-      Body: body,
-      ContentType: "application/json",
-    }),
-  );
+  try {
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: joinPrefix(prefix, MANIFEST_KEY),
+        Body: body,
+        ContentType: "application/json",
+        ...(etag ? { IfMatch: etag } : { IfNoneMatch: "*" }),
+      }),
+    );
+  } catch (e) {
+    const status = httpStatus(e);
+    if (status === 412 || status === 409) throw new ManifestConflictError();
+    throw e;
+  }
 }
 
 export function pruneTombstones(

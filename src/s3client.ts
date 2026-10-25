@@ -64,6 +64,14 @@ export class ObsidianHttpHandler implements HttpHandler {
       if (lower === "host" || lower === "content-length") continue;
       headers[k] = v;
     }
+    // requestUrl goes through the platform HTTP stack, which has a cache. S3
+    // responses carry Last-Modified but no Cache-Control, so they get cached
+    // heuristically (10% of the object's age -- days, for a manifest that
+    // hadn't changed in weeks) and writes go to a different URL (?x-id=PutObject)
+    // that never invalidates them. A stale manifest makes the merge delete and
+    // conflict files at random, so every request must bypass the cache.
+    headers["Cache-Control"] = "no-cache";
+    headers["Pragma"] = "no-cache";
 
     const body = bodyToArrayBuffer(request.body);
 
